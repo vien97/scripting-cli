@@ -1,12 +1,16 @@
 import crypto from 'crypto';
 export declare const PROTOCOL_VERSION = 1;
 export declare const MAX_SOURCE_BYTES: number;
+export declare const MAX_STREAMED_SOURCE_BYTES: number;
 export declare const MAX_FILES = 2000;
 export declare const MAX_IMAGE_BYTES: number;
 export declare const widgetFamilies: string[];
 export declare class AgentError extends Error {
     code: string;
     constructor(code: string, message: string);
+}
+export declare class SourceByteLimitError extends AgentError {
+    constructor(limit: number, file: string);
 }
 export declare const hash: (bytes: crypto.BinaryLike) => string;
 export interface SourceFile {
@@ -19,6 +23,18 @@ export interface SourceSnapshot {
     files: SourceFile[];
     ignore: string[];
 }
+export interface SourceManifest {
+    revision: string;
+    files: {
+        path: string;
+        sha256: string;
+        size: number;
+    }[];
+    ignore: string[];
+}
+export type CapturedSourceManifest = SourceManifest & {
+    matchesCurrentFile: (relative: string) => boolean;
+};
 export interface WidgetCase {
     id: string;
     family: string;
@@ -62,6 +78,7 @@ export declare function validPackageName(value: unknown): value is string;
 export declare function safeRelativePath(value: string): boolean;
 export declare function revisionForFiles(files: Pick<SourceFile, 'path' | 'sha256'>[]): string;
 export declare function snapshotSource(workspace: string, name: string, ignore: string[], kind?: 'scripts' | 'skills'): Promise<SourceSnapshot>;
+export declare function snapshotSource(workspace: string, name: string, ignore: string[], kind: 'scripts', manifestOnly: true, check?: () => void): Promise<CapturedSourceManifest>;
 export declare const snapshotScript: typeof snapshotSource;
 /** @deprecated Protocol-v1 compatibility exports. */
 export declare const snapshotProject: typeof snapshotSource;

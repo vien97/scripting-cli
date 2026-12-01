@@ -10,6 +10,7 @@ interface Peer {
     metadata?: any;
     pending: Map<string, {
         request: any;
+        sourceSignal?: AbortSignal;
         resolve: (reply: any) => void;
         reject: (error: Error) => void;
     }>;
@@ -18,7 +19,7 @@ interface Peer {
         project?: () => string | null;
         ignore: () => string[];
         pause: () => void;
-        resume: (snapshot?: SourceSnapshot, bindingId?: string) => void;
+        resume: (snapshot?: SourceSnapshot, bindingId?: string, matchesStreamedFile?: (relative: string) => boolean) => void;
         skill?: () => {
             name: string;
             bindingId: string;
@@ -72,6 +73,15 @@ export declare class AgentBroker {
     devices(): Promise<any[]>;
     submit(raw: unknown): Job;
     private execute;
+    sourceFile(socketId: string, runId: string, index: number): {
+        root: string;
+        file: {
+            path: string;
+            sha256: string;
+            size: number;
+        };
+        signal: AbortSignal;
+    };
     get(id: string): any;
     cancel(id: string): any;
     private publicJob;

@@ -39,6 +39,8 @@ class AgentBroker {
             const capabilities = (0, dev_terms_1.scriptCapabilities)(meta.capabilities);
             if (meta.screenshotFinal === true && !capabilities.includes('screenshot-final'))
                 capabilities.push('screenshot-final');
+            if (meta.sourceHTTP === true && !capabilities.includes('source-http-v1'))
+                capabilities.push('source-http-v1');
             if (peer.metadata && peer.metadata.sessionId !== meta.sessionId)
                 this.invalidate(peer);
             peer.metadata = { protocolVersion: 1, deviceId: meta.deviceId, sessionId: meta.sessionId,
@@ -118,7 +120,7 @@ class AgentBroker {
             throw new agent_protocol_1.AgentError('device_ambiguous', 'Select a device using --device.');
         return found[0];
     }
-    call(peer, request, deadline) {
+    call(peer, request, deadline, sourceSignal) {
         return new Promise((resolve, reject) => {
             const finish = (value, error) => {
                 clearTimeout(timer);
@@ -126,7 +128,7 @@ class AgentBroker {
                 error ? reject(error) : resolve(value);
             };
             const timer = setTimeout(() => finish(undefined, new agent_protocol_1.AgentError('device_timeout', 'Device did not return a result before the deadline.')), Math.max(1, deadline - Date.now()));
-            peer.pending.set(request.requestId, { request, resolve: value => finish(value), reject: error => finish(undefined, error) });
+            peer.pending.set(request.requestId, { request, sourceSignal, resolve: value => finish(value), reject: error => finish(undefined, error) });
             peer.socket.emit('agentRequest', request);
         });
     }
@@ -193,6 +195,9 @@ class AgentBroker {
     async execute(job, peer, command, mutation) {
         const deadline = Date.now() + (command.options?.timeout ?? 30) * 1000;
         let acknowledgedSnapshot;
+        let matchesStreamedFile;
+        let sourceTransfer;
+        let sourceDeadline;
         const skillRun = command.method === 'skills.run';
         let skillBinding = null;
         if (mutation) {
@@ -208,7 +213,30 @@ class AgentBroker {
             }
             if (command.method === 'scripts.create')
                 this.scaffold(job.script);
-            const snapshot = skillRun ? await (0, skill_sync_1.snapshotSkill)(this.workspace, command.skill, peer.hooks.ignore()) : mutation && !command.options?.noSync ? await (0, agent_protocol_1.snapshotScript)(this.workspace, job.script, peer.hooks.ignore()) : undefined;
+            const ignore = peer.hooks.ignore();
+            let snapshot;
+            let sourceManifest;
+            if (skillRun) {
+                snapshot = await (0, skill_sync_1.snapshotSkill)(this.workspace, command.skill, ignore);
+            }
+            else if (mutation && !command.options?.noSync) {
+                try {
+                    snapshot = await (0, agent_protocol_1.snapshotScript)(this.workspace, job.script, ignore);
+                }
+                catch (error) {
+                    if (command.method !== 'run' || !(error instanceof agent_protocol_1.SourceByteLimitError))
+                        throw error;
+                    if (!peer.metadata.capabilities.includes('source-http-v1')) {
+                        throw new agent_protocol_1.AgentError('source_limit', `${error.message} Update Scripting to run large scripts from the CLI.`);
+                    }
+                    sourceManifest = await (0, agent_protocol_1.snapshotScript)(this.workspace, job.script, ignore, 'scripts', true, () => {
+                        if (job.cancellationRequested || terminal(job.status))
+                            throw new agent_protocol_1.AgentError('cancelled', 'Source preparation cancelled.');
+                        if (Date.now() >= deadline)
+                            throw new agent_protocol_1.AgentError('execution_timeout', 'The command deadline expired while preparing source.');
+                    });
+                }
+            }
             if (terminal(job.status))
                 return;
             // Cancellation during local snapshot capture precedes native admission.
@@ -224,17 +252,36 @@ class AgentBroker {
                 throw new agent_protocol_1.AgentError('disconnected', 'The session changed before execution.');
             if (mutation && !skillRun && !scriptChanges.includes(command.method) && this.selectedScript(peer) !== job.script)
                 throw new agent_protocol_1.AgentError('script_mismatch', 'The debug script changed.');
-            const request = { ...command, protocolVersion: 1, requestId: job.requestId, runId: job.runId, sessionId: job.sessionId, method: (0, dev_terms_1.wireMethod)(command.method), project: command.script ?? job.script, ignore: peer.hooks.ignore(), deadline, budgetMs: Math.max(1, deadline - Date.now()), snapshot, ...(skillRun ? { bindingId: skillBinding.bindingId, baseRevision: skillBinding.revision } : {}) };
-            job.requestedRevision = snapshot?.revision;
+            const transfer = sourceManifest && { files: sourceManifest.files, revision: sourceManifest.revision, ignore: sourceManifest.ignore };
+            const request = { ...command, protocolVersion: 1, requestId: job.requestId, runId: job.runId, sessionId: job.sessionId, method: (0, dev_terms_1.wireMethod)(command.method), project: command.script ?? job.script, ignore, deadline, budgetMs: Math.max(1, deadline - Date.now()), snapshot, sourceManifest: transfer, ...(skillRun ? { bindingId: skillBinding.bindingId, baseRevision: skillBinding.revision } : {}) };
+            job.requestedRevision = snapshot?.revision ?? sourceManifest?.revision;
             job.status = mutation ? 'syncing' : 'running';
-            const reply = await this.call(peer, request, deadline + 3000);
+            if (transfer) {
+                const controller = new AbortController();
+                sourceTransfer = controller;
+                const cancelRun = job.cancel;
+                job.cancel = () => { controller.abort(); cancelRun?.(); };
+                sourceDeadline = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
+            }
+            const reply = await this.call(peer, request, deadline + 3000, sourceTransfer?.signal);
             if (snapshot && reply.revision === snapshot.revision)
                 acknowledgedSnapshot = snapshot;
+            if (sourceManifest && reply.revision === sourceManifest.revision && this.selectedScript(peer) === job.script) {
+                matchesStreamedFile = relative => {
+                    try {
+                        return sourceManifest.matchesCurrentFile(relative);
+                    }
+                    catch (error) {
+                        console.error('Could not compare a deferred source update:', error);
+                        return false;
+                    }
+                };
+            }
             if (terminal(job.status))
                 return;
             if (!terminal(reply.status))
                 throw new agent_protocol_1.AgentError('invalid_response', 'Device did not return a terminal result.');
-            if (mutation && reply.status === 'completed' && (!reply.revision || (snapshot && reply.revision !== snapshot.revision)))
+            if (mutation && reply.status === 'completed' && (!reply.revision || (job.requestedRevision && reply.revision !== job.requestedRevision)))
                 throw new agent_protocol_1.AgentError('invalid_response', 'Source revision did not match the applied snapshot.');
             if (reply.status === 'completed' && scriptChanges.includes(command.method)) {
                 const selectScript = peer.hooks.switchScript ?? peer.hooks.switchProject;
@@ -249,19 +296,38 @@ class AgentBroker {
         }
         catch (e) {
             if (!terminal(job.status)) {
-                job.status = 'failed';
-                job.error = (0, agent_protocol_1.failure)(e);
+                job.status = job.cancellationRequested ? 'cancelled' : 'failed';
+                job.error = job.cancellationRequested ? { code: 'cancelled', message: 'Source preparation or execution cancelled.' } : (0, agent_protocol_1.failure)(e);
                 job.cancel?.();
             }
         }
         finally {
+            clearTimeout(sourceDeadline);
+            sourceTransfer?.abort();
             if (mutation) {
-                peer.hooks.resume(acknowledgedSnapshot, skillRun ? skillBinding?.bindingId : undefined);
+                peer.hooks.resume(acknowledgedSnapshot, skillRun ? skillBinding?.bindingId : undefined, matchesStreamedFile);
                 this.activeMutations.delete(job.deviceId);
             }
             job.cancel = undefined;
             this.event(job, 'stage', { stage: job.status });
         }
+    }
+    sourceFile(socketId, runId, index) {
+        const job = this.jobs.get(runId);
+        const peer = this.peers.get(socketId);
+        const pending = job && peer?.pending.get(job.requestId);
+        const request = pending?.request;
+        const signal = pending?.sourceSignal;
+        if (!job || !peer?.socket.connected || !request || !signal || signal.aborted || request.runId !== runId ||
+            request.sessionId !== peer.metadata?.sessionId || job.cancellationRequested || terminal(job.status) ||
+            Date.now() >= request.deadline || this.selectedScript(peer) !== job.script) {
+            throw new agent_protocol_1.AgentError('source_unavailable', 'The desktop source transfer is no longer active.');
+        }
+        const manifest = request.sourceManifest;
+        const file = manifest?.files[index];
+        if (!file)
+            throw new agent_protocol_1.AgentError('source_unavailable', 'The requested file is not in this source transfer.');
+        return { root: path_1.default.join(this.workspace, 'scripts', job.script), file, signal };
     }
     get(id) { this.prune(); const job = this.jobs.get(id); if (!job)
         throw new agent_protocol_1.AgentError('job_not_found', 'Unknown or expired run ID.'); return this.publicJob(job); }

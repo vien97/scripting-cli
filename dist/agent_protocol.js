@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.validProjectName = exports.snapshotProject = exports.snapshotScript = exports.methods = exports.hash = exports.AgentError = exports.widgetFamilies = exports.MAX_IMAGE_BYTES = exports.MAX_FILES = exports.MAX_SOURCE_BYTES = exports.PROTOCOL_VERSION = void 0;
+exports.validProjectName = exports.snapshotProject = exports.snapshotScript = exports.methods = exports.hash = exports.SourceByteLimitError = exports.AgentError = exports.widgetFamilies = exports.MAX_IMAGE_BYTES = exports.MAX_FILES = exports.MAX_STREAMED_SOURCE_BYTES = exports.MAX_SOURCE_BYTES = exports.PROTOCOL_VERSION = void 0;
 exports.validateCommand = validateCommand;
 exports.validPackageName = validPackageName;
 exports.safeRelativePath = safeRelativePath;
@@ -18,6 +18,7 @@ const crypto_1 = __importDefault(require("crypto"));
 const util_1 = require("./util");
 exports.PROTOCOL_VERSION = 1;
 exports.MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+exports.MAX_STREAMED_SOURCE_BYTES = 100 * 1024 * 1024;
 exports.MAX_FILES = 2000;
 exports.MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 exports.widgetFamilies = ['systemSmall', 'systemMedium', 'systemLarge', 'systemExtraLarge', 'accessoryCircular', 'accessoryRectangular', 'accessoryInline'];
@@ -29,6 +30,12 @@ class AgentError extends Error {
     }
 }
 exports.AgentError = AgentError;
+class SourceByteLimitError extends AgentError {
+    constructor(limit, file) {
+        super('source_limit', `Desktop source exceeds ${limit / (1024 * 1024)} MiB at ${file}.`);
+    }
+}
+exports.SourceByteLimitError = SourceByteLimitError;
 const hash = (bytes) => crypto_1.default.createHash('sha256').update(bytes).digest('hex');
 exports.hash = hash;
 exports.methods = ['status', 'docs.search', 'docs.get', 'api.get', 'run', 'widget', 'widget.batch', 'scripts.list', 'scripts.inspect', 'scripts.create', 'scripts.attach', 'skills.run'];
@@ -98,7 +105,7 @@ function safeRelativePath(value) {
 function revisionForFiles(files) {
     return (0, exports.hash)([...files].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))).map(f => `${f.path}\0${f.sha256}\n`).join(''));
 }
-async function snapshotSource(workspace, name, ignore, kind = 'scripts') {
+async function snapshotSource(workspace, name, ignore, kind = 'scripts', manifestOnly = false, check) {
     if (!validPackageName(name))
         throw new AgentError(kind === 'skills' ? 'invalid_skill' : 'invalid_script', 'Invalid source name.');
     const root = path_1.default.join(workspace, kind, name);
@@ -106,10 +113,14 @@ async function snapshotSource(workspace, name, ignore, kind = 'scripts') {
     if ((await fs_1.default.promises.realpath(root)) !== path_1.default.join(scripts, name) || (await fs_1.default.promises.lstat(root)).isSymbolicLink())
         throw new AgentError('invalid_path', 'Source symlinks are unsupported.');
     const files = [];
+    const manifest = [];
+    const limit = manifestOnly ? exports.MAX_STREAMED_SOURCE_BYTES : exports.MAX_SOURCE_BYTES;
     let bytes = 0;
     const stamps = [];
+    const manifestStats = new Map();
     async function visit(relative) {
         for (const name of (await fs_1.default.promises.readdir(path_1.default.join(root, relative))).sort()) {
+            check?.();
             const file = relative ? `${relative}/${name}` : name;
             if ((0, util_1.isIgnoredPath)(file, ignore))
                 continue;
@@ -125,42 +136,69 @@ async function snapshotSource(workspace, name, ignore, kind = 'scripts') {
             }
             if (!before.isFile())
                 throw new AgentError('invalid_path', `Not a regular file: ${file}`);
-            if (bytes + before.size > exports.MAX_SOURCE_BYTES || files.length >= exports.MAX_FILES)
-                throw new AgentError('source_limit', 'Source snapshot exceeds 8 MiB or 2000 files.');
+            if (files.length + manifest.length >= exports.MAX_FILES)
+                throw new AgentError('source_limit', 'Desktop source exceeds 2000 files.');
+            if (bytes + before.size > limit)
+                throw new SourceByteLimitError(limit, file);
             const handle = await fs_1.default.promises.open(full, fs_1.default.constants.O_RDONLY | (fs_1.default.constants.O_NOFOLLOW || 0));
-            let data, after;
+            let data, read = 0, after;
+            const digest = crypto_1.default.createHash('sha256');
             try {
                 const opened = await handle.stat();
                 if (!opened.isFile() || opened.ino !== before.ino)
                     throw new AgentError('source_changed', 'Source was replaced during capture.');
-                const buffer = Buffer.alloc(before.size + 1);
-                let read = 0;
-                while (read < buffer.length) {
-                    const result = await handle.read(buffer, read, buffer.length - read, read);
-                    if (!result.bytesRead)
+                const buffer = Buffer.alloc(manifestOnly ? Math.min(before.size + 1, 256 * 1024) : before.size + 1);
+                while (read <= before.size) {
+                    check?.();
+                    const count = Math.min(buffer.length, before.size + 1 - read);
+                    const { bytesRead } = await handle.read(buffer, manifestOnly ? 0 : read, count, read);
+                    if (!bytesRead)
                         break;
-                    read += result.bytesRead;
+                    if (manifestOnly)
+                        digest.update(buffer.subarray(0, bytesRead));
+                    read += bytesRead;
                 }
-                data = buffer.subarray(0, read);
+                if (!manifestOnly)
+                    data = buffer.subarray(0, read);
                 after = await handle.stat();
             }
             finally {
                 await handle.close();
             }
             const named = await fs_1.default.promises.lstat(full);
-            if (before.ino !== after.ino || before.ino !== named.ino || named.isSymbolicLink() || before.mtimeMs !== after.mtimeMs || before.size !== data.length || after.size !== data.length)
+            if (before.ino !== after.ino || before.ino !== named.ino || named.isSymbolicLink() || before.mtimeMs !== after.mtimeMs || before.size !== read || after.size !== read)
                 throw new AgentError('source_changed', 'Source changed while taking the snapshot; retry explicitly.');
             stamps.push({ full, ino: after.ino, mtimeMs: after.mtimeMs, size: after.size });
-            bytes += data.length;
-            files.push({ path: file, sha256: (0, exports.hash)(data), data: data.toString('base64') });
+            bytes += read;
+            if (data)
+                files.push({ path: file, sha256: (0, exports.hash)(data), data: data.toString('base64') });
+            else {
+                manifest.push({ path: file, sha256: digest.digest('hex'), size: read });
+                manifestStats.set(file, after);
+            }
         }
     }
     await visit('');
     for (const stamp of stamps) {
+        check?.();
         const final = await fs_1.default.promises.lstat(stamp.full);
         if (!final.isFile() || final.isSymbolicLink() || final.ino !== stamp.ino || final.mtimeMs !== stamp.mtimeMs || final.size !== stamp.size)
             throw new AgentError('source_changed', 'Source changed during the snapshot; retry explicitly.');
     }
+    if (manifestOnly)
+        return {
+            files: manifest, revision: revisionForFiles(manifest), ignore: [...ignore],
+            matchesCurrentFile(relative) {
+                if (!safeRelativePath(relative))
+                    return false;
+                const current = fs_1.default.lstatSync(path_1.default.join(root, relative), { throwIfNoEntry: false });
+                const captured = manifestStats.get(relative);
+                if (!current || !captured)
+                    return !current && !captured;
+                return current.isFile() && current.dev === captured.dev && current.ino === captured.ino &&
+                    current.size === captured.size && current.mtimeMs === captured.mtimeMs && current.ctimeMs === captured.ctimeMs;
+            }
+        };
     return { files, revision: revisionForFiles(files), ignore: [...ignore] };
 }
 exports.snapshotScript = snapshotSource;

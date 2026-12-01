@@ -292,9 +292,13 @@ or device timeout, `130` caller cancellation. Stable error codes include
 `unsupported_capability`. Inspect the result instead of treating a successful
 connection or preview presentation as completed execution.
 
-Source snapshots include at most 8 MiB and 2000 regular files, using the existing
-ignore rules. Source symlinks and unsafe paths are rejected. Screenshots are
-bounded to 8 MiB and 16 megapixels. The App preserves excluded files and the
+Inline snapshots include at most 8 MiB. With a compatible App, `run` can transfer
+up to 100 MiB using individual file downloads. Both transfers allow up to 2000
+regular files. The App checks the complete revision before applying it and
+running the script.
+`scripts inspect` reads file digests on the App without transferring source bytes.
+Both paths use the existing ignore rules. Source symlinks and unsafe paths are
+rejected. Screenshots are bounded to 8 MiB and 16 megapixels. The App preserves excluded files and the
 script's permission identity. A separate authenticated loopback control server
 connects desktop commands to the running service; its credentials live in a
 private per-user OS temporary directory, not the script or command output.

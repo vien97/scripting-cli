@@ -67,12 +67,13 @@ export class Controller {
       },
       ignore: () => this.config.ignore,
       pause: () => { this.agentPauses++; this.skillSync.pause(); },
-      resume: (snapshot, bindingId) => {
+      resume: (snapshot, bindingId, matchesStreamedFile) => {
         this.skillSync.resume(bindingId === this.skillSync.selected()?.bindingId ? snapshot : undefined);
         this.agentPauses = Math.max(0, this.agentPauses - 1);
         if (!this.agentPauses) {
           for (const { event, data } of this.pendingAgentChanges.values()) {
             if (snapshot && this.scriptName && isAcknowledgedChange(process.cwd(),this.scriptName,data.filePath,snapshot)) continue;
+            if (matchesStreamedFile?.(data.filePath)) continue;
             this.socket?.emit(event, data);
           }
           this.pendingAgentChanges.clear();

@@ -4,10 +4,10 @@ import { snapshotSkill } from './skill_sync';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { AgentCommand, AgentError, failure, PROTOCOL_VERSION, snapshotScript, validateCommand, hash, MAX_IMAGE_BYTES, SourceSnapshot } from './agent_protocol';
+import { AgentCommand, AgentError, failure, PROTOCOL_VERSION, snapshotScript, validateCommand, hash, MAX_IMAGE_BYTES, SourceSnapshot, SourceManifest, CapturedSourceManifest, SourceByteLimitError } from './agent_protocol';
 
 type SocketPeer = { id: string; connected: boolean; on: (event: string, cb: (...args: any[]) => void) => unknown; emit: (event: string, ...args: any[]) => unknown; };
-interface Peer { socket: SocketPeer; metadata?: any; pending: Map<string, {request: any; resolve: (reply:any)=>void; reject: (error:Error)=>void}>; hooks: { script?: () => string | null; project?: () => string | null; ignore: () => string[]; pause: () => void; resume: (snapshot?: SourceSnapshot, bindingId?: string) => void; skill?: () => {name:string;bindingId:string;revision:string}|null; skillReady?: () => Promise<void>; switchScript?: (script: string) => Promise<void>; switchProject?: (project: string) => Promise<void>; types?: (files:Record<string,string>)=>Promise<void>; }; }
+interface Peer { socket: SocketPeer; metadata?: any; pending: Map<string, {request: any; sourceSignal?: AbortSignal; resolve: (reply:any)=>void; reject: (error:Error)=>void}>; hooks: { script?: () => string | null; project?: () => string | null; ignore: () => string[]; pause: () => void; resume: (snapshot?: SourceSnapshot, bindingId?: string, matchesStreamedFile?: (relative: string) => boolean) => void; skill?: () => {name:string;bindingId:string;revision:string}|null; skillReady?: () => Promise<void>; switchScript?: (script: string) => Promise<void>; switchProject?: (project: string) => Promise<void>; types?: (files:Record<string,string>)=>Promise<void>; }; }
 interface Job { runId: string; requestId: string; deviceId: string; sessionId: string; script?: string; skill?: string; entry?: string; requestedRevision?: string; revision?: string; status: string; result?: any; error?: { code: string; message: string }; createdAt: number; cancellationRequested?: boolean; fingerprint: string; cancel?: () => void; }
 const mutations = ['run','widget','widget.batch','scripts.create','scripts.attach','skills.run'];
 const scriptChanges = ['scripts.create','scripts.attach'];
@@ -30,6 +30,7 @@ export class AgentBroker {
       if (meta.capabilities.length > 32 || !meta.capabilities.every((value:any)=>typeof value==='string' && value.length<64)) return;
       const capabilities = scriptCapabilities(meta.capabilities);
       if (meta.screenshotFinal === true && !capabilities.includes('screenshot-final')) capabilities.push('screenshot-final');
+      if (meta.sourceHTTP === true && !capabilities.includes('source-http-v1')) capabilities.push('source-http-v1');
       if (peer.metadata && peer.metadata.sessionId !== meta.sessionId) this.invalidate(peer);
       peer.metadata = {protocolVersion:1,deviceId:meta.deviceId,sessionId:meta.sessionId,
         name:typeof meta.name==='string'?meta.name.slice(0,128):'Scripting device',
@@ -86,14 +87,14 @@ export class AgentBroker {
     if (found.length !== 1) throw new AgentError('device_ambiguous', 'Select a device using --device.');
     return found[0];
   }
-  private call(peer: Peer, request: any, deadline: number): Promise<any> {
+  private call(peer: Peer, request: any, deadline: number, sourceSignal?: AbortSignal): Promise<any> {
     return new Promise((resolve,reject) => {
       const finish = (value:any, error?:Error) => {
         clearTimeout(timer); peer.pending.delete(request.requestId);
         error ? reject(error) : resolve(value);
       };
       const timer = setTimeout(() => finish(undefined,new AgentError('device_timeout','Device did not return a result before the deadline.')), Math.max(1,deadline-Date.now()));
-      peer.pending.set(request.requestId,{request,resolve:value=>finish(value),reject:error=>finish(undefined,error)});
+      peer.pending.set(request.requestId,{request,sourceSignal,resolve:value=>finish(value),reject:error=>finish(undefined,error)});
       peer.socket.emit('agentRequest',request);
     });
   }
@@ -142,13 +143,34 @@ export class AgentBroker {
   private async execute(job: Job, peer: Peer, command: AgentCommand, mutation: boolean) {
     const deadline = Date.now() + (command.options?.timeout ?? 30) * 1000;
     let acknowledgedSnapshot: SourceSnapshot | undefined;
+    let matchesStreamedFile: CapturedSourceManifest['matchesCurrentFile'] | undefined;
+    let sourceTransfer: AbortController | undefined;
+    let sourceDeadline: ReturnType<typeof setTimeout> | undefined;
     const skillRun = command.method === 'skills.run';
     let skillBinding: ReturnType<NonNullable<Peer['hooks']['skill']>> = null;
     if (mutation) { this.activeMutations.add(job.deviceId); peer.hooks.pause(); }
     try {
       if(skillRun) {await peer.hooks.skillReady?.();skillBinding=peer.hooks.skill?.()??null;if(!skillBinding||skillBinding.name!==command.skill)throw new AgentError('skill_mismatch','The skill binding changed.');}
       if(command.method==='scripts.create') this.scaffold(job.script!);
-      const snapshot = skillRun ? await snapshotSkill(this.workspace, command.skill!, peer.hooks.ignore()) : mutation && !command.options?.noSync ? await snapshotScript(this.workspace, job.script!, peer.hooks.ignore()) : undefined;
+      const ignore = peer.hooks.ignore();
+      let snapshot: SourceSnapshot | undefined;
+      let sourceManifest: CapturedSourceManifest | undefined;
+      if (skillRun) {
+        snapshot = await snapshotSkill(this.workspace, command.skill!, ignore);
+      } else if (mutation && !command.options?.noSync) {
+        try {
+          snapshot = await snapshotScript(this.workspace, job.script!, ignore);
+        } catch (error) {
+          if (command.method !== 'run' || !(error instanceof SourceByteLimitError)) throw error;
+          if (!peer.metadata.capabilities.includes('source-http-v1')) {
+            throw new AgentError('source_limit', `${error.message} Update Scripting to run large scripts from the CLI.`);
+          }
+          sourceManifest = await snapshotScript(this.workspace, job.script!, ignore, 'scripts', true, () => {
+            if (job.cancellationRequested || terminal(job.status)) throw new AgentError('cancelled', 'Source preparation cancelled.');
+            if (Date.now() >= deadline) throw new AgentError('execution_timeout', 'The command deadline expired while preparing source.');
+          });
+        }
+      }
       if (terminal(job.status)) return;
       // Cancellation during local snapshot capture precedes native admission.
       // Do not send a later request after its cancellation event was ignored.
@@ -158,13 +180,30 @@ export class AgentBroker {
       if (Date.now() >= deadline) throw new AgentError('execution_timeout','The command deadline expired while preparing source.');
       if (peer.metadata?.sessionId !== job.sessionId || !peer.socket.connected) throw new AgentError('disconnected', 'The session changed before execution.');
       if (mutation && !skillRun && !scriptChanges.includes(command.method) && this.selectedScript(peer) !== job.script) throw new AgentError('script_mismatch', 'The debug script changed.');
-      const request = { ...command, protocolVersion: 1, requestId: job.requestId, runId: job.runId, sessionId: job.sessionId, method:wireMethod(command.method), project: command.script ?? job.script, ignore:peer.hooks.ignore(), deadline, budgetMs: Math.max(1,deadline-Date.now()), snapshot, ...(skillRun ? {bindingId:skillBinding!.bindingId,baseRevision:skillBinding!.revision} : {}) };
-      job.requestedRevision = snapshot?.revision; job.status = mutation ? 'syncing' : 'running';
-      const reply = await this.call(peer, request, deadline + 3000);
+      const transfer = sourceManifest && { files: sourceManifest.files, revision: sourceManifest.revision, ignore: sourceManifest.ignore };
+      const request = { ...command, protocolVersion: 1, requestId: job.requestId, runId: job.runId, sessionId: job.sessionId, method:wireMethod(command.method), project: command.script ?? job.script, ignore, deadline, budgetMs: Math.max(1,deadline-Date.now()), snapshot, sourceManifest: transfer, ...(skillRun ? {bindingId:skillBinding!.bindingId,baseRevision:skillBinding!.revision} : {}) };
+      job.requestedRevision = snapshot?.revision ?? sourceManifest?.revision; job.status = mutation ? 'syncing' : 'running';
+      if (transfer) {
+        const controller = new AbortController();
+        sourceTransfer = controller;
+        const cancelRun = job.cancel;
+        job.cancel = () => { controller.abort(); cancelRun?.(); };
+        sourceDeadline = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
+      }
+      const reply = await this.call(peer, request, deadline + 3000, sourceTransfer?.signal);
       if (snapshot && reply.revision === snapshot.revision) acknowledgedSnapshot = snapshot;
+      if (sourceManifest && reply.revision === sourceManifest.revision && this.selectedScript(peer) === job.script) {
+        matchesStreamedFile = relative => {
+          try { return sourceManifest.matchesCurrentFile(relative); }
+          catch (error) {
+            console.error('Could not compare a deferred source update:', error);
+            return false;
+          }
+        };
+      }
       if (terminal(job.status)) return;
       if (!terminal(reply.status)) throw new AgentError('invalid_response', 'Device did not return a terminal result.');
-      if (mutation && reply.status === 'completed' && (!reply.revision || (snapshot && reply.revision !== snapshot.revision))) throw new AgentError('invalid_response', 'Source revision did not match the applied snapshot.');
+      if (mutation && reply.status === 'completed' && (!reply.revision || (job.requestedRevision && reply.revision !== job.requestedRevision))) throw new AgentError('invalid_response', 'Source revision did not match the applied snapshot.');
       if(reply.status==='completed' && scriptChanges.includes(command.method)) {
         const selectScript=peer.hooks.switchScript??peer.hooks.switchProject;
         if(!selectScript) throw new AgentError('unsupported_capability','Server cannot change scripts.');
@@ -172,8 +211,35 @@ export class AgentBroker {
       }
       job.result = scriptResult(this.storeArtifact(reply.result,job.runId));
       job.status = reply.status; job.revision = reply.revision ?? job.revision; job.error = scriptError(reply.error);
-    } catch (e) { if (!terminal(job.status)) { job.status = 'failed'; job.error = failure(e); job.cancel?.(); } }
-    finally { if (mutation) { peer.hooks.resume(acknowledgedSnapshot, skillRun ? skillBinding?.bindingId : undefined); this.activeMutations.delete(job.deviceId); } job.cancel = undefined;this.event(job,'stage',{stage:job.status}); }
+    } catch (e) {
+      if (!terminal(job.status)) {
+        job.status = job.cancellationRequested ? 'cancelled' : 'failed';
+        job.error = job.cancellationRequested ? { code: 'cancelled', message: 'Source preparation or execution cancelled.' } : failure(e);
+        job.cancel?.();
+      }
+    }
+    finally {
+      clearTimeout(sourceDeadline);
+      sourceTransfer?.abort();
+      if (mutation) { peer.hooks.resume(acknowledgedSnapshot, skillRun ? skillBinding?.bindingId : undefined, matchesStreamedFile); this.activeMutations.delete(job.deviceId); }
+      job.cancel = undefined;this.event(job,'stage',{stage:job.status});
+    }
+  }
+  sourceFile(socketId: string, runId: string, index: number) {
+    const job = this.jobs.get(runId);
+    const peer = this.peers.get(socketId);
+    const pending = job && peer?.pending.get(job.requestId);
+    const request = pending?.request;
+    const signal = pending?.sourceSignal;
+    if (!job || !peer?.socket.connected || !request || !signal || signal.aborted || request.runId !== runId ||
+        request.sessionId !== peer.metadata?.sessionId || job.cancellationRequested || terminal(job.status) ||
+        Date.now() >= request.deadline || this.selectedScript(peer) !== job.script) {
+      throw new AgentError('source_unavailable', 'The desktop source transfer is no longer active.');
+    }
+    const manifest = request.sourceManifest as SourceManifest | undefined;
+    const file = manifest?.files[index];
+    if (!file) throw new AgentError('source_unavailable', 'The requested file is not in this source transfer.');
+    return { root: path.join(this.workspace, 'scripts', job.script!), file, signal };
   }
   get(id: string) { this.prune(); const job = this.jobs.get(id); if (!job) throw new AgentError('job_not_found', 'Unknown or expired run ID.'); return this.publicJob(job); }
   cancel(id: string) { const job = this.jobs.get(id); if (!job) throw new AgentError('job_not_found', 'Unknown run ID.'); if (!terminal(job.status)) { job.cancellationRequested = true; job.status = 'cancelling';this.event(job,'stage',{stage:'cancelling'}); job.cancel?.(); } return this.publicJob(job); }

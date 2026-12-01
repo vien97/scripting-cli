@@ -50,6 +50,11 @@ test('snapshot rejects traversal, symlinks and oversized files',async t=>{
   await assert.rejects(snapshotProject(root,'Fixture',[]),e=>e.code==='invalid_path');fs.unlinkSync(path.join(project,'escape'));
   fs.writeFileSync(path.join(project,'huge'),Buffer.alloc(8*1024*1024+1));
   await assert.rejects(snapshotProject(root,'Fixture',[]),e=>e.code==='source_limit');
+  const manifest = await snapshotProject(root, 'Fixture', [], 'scripts', true);
+  const huge = manifest.files.find(file => file.path === 'huge');
+  assert.equal(huge.size, 8 * 1024 * 1024 + 1);
+  assert.equal(huge.sha256, hash(fs.readFileSync(path.join(project, 'huge'))));
+  assert.ok(!('data' in huge));
 });
 test('invalid options fail before dispatch',()=>{
   for(const value of [{method:'run',options:{timeout:0}},{method:'run',options:{captureAfter:11}},{method:'widget',options:{family:'invented'}},{method:'run',options:{screenshot:'yes'}}])assert.throws(()=>validateCommand(value),e=>e.code==='invalid_request');
@@ -78,13 +83,38 @@ test('multiple devices require explicit choice and project mismatch cannot execu
   assert.throws(()=>single.submit({method:'run',project:'Other'}),e=>e.code==='script_mismatch');
 });
 test('run transfers a complete revision and preserves result identity; repeated request does not run twice',async t=>{
-  const broker=new AgentBroker(fixture(t));t.after(()=>broker.close());
-  const peer=device(broker,undefined,(request,reply)=>queueMicrotask(()=>reply({status:'completed',revision:request.snapshot.revision,result:{value:'done'}})));
+  const root = fixture(t);
+  const broker=new AgentBroker(root);t.after(()=>broker.close());
+  let sourceSignal;
+  const peer=device(broker,undefined,(request,reply)=>queueMicrotask(()=>{
+    if (request.sourceManifest) {
+      const index = request.sourceManifest.files.findIndex(file => file.path === 'large.bin');
+      const { file, signal } = broker.sourceFile(peer.socket.id, request.runId, index);
+      assert.equal(file.size, 8 * 1024 * 1024 + 1);
+      assert.equal(signal.aborted, false);
+      sourceSignal = signal;
+    }
+    reply({status:'completed',revision:(request.snapshot ?? request.sourceManifest).revision,result:{value:'done'}});
+  }), {sourceHTTP: true});
   const command={method:'run',requestId:uuid()};const job=broker.submit(command);const result=await finished(broker,job.runId);
   assert.equal(result.status,'completed');assert.equal(result.revision,peer.state.requests[0].snapshot.revision);
   assert.equal(peer.state.requests.length,1);assert.equal(peer.state.pauses,1);assert.equal(peer.state.resumes,1);
   assert.equal(broker.submit(command).runId,job.runId);assert.equal(peer.state.requests.length,1);
   assert.throws(()=>broker.submit({...command,options:{screenshot:true}}),e=>e.code==='request_id_reused');
+  const large = path.join(root, 'scripts', 'Fixture', 'large.bin');
+  fs.writeFileSync(large, '');
+  fs.truncateSync(large, 8 * 1024 * 1024 + 1);
+  const streamed = await finished(broker, broker.submit({method:'run'}).runId);
+  assert.equal(streamed.status, 'completed');
+  assert.equal(peer.state.requests[1].snapshot, undefined);
+  assert.equal(streamed.revision, peer.state.requests[1].sourceManifest.revision);
+  assert.equal(sourceSignal.aborted, true);
+  assert.throws(() => broker.sourceFile(peer.socket.id, streamed.runId, 0), e => e.code === 'source_unavailable');
+  const legacy = device(broker);
+  const rejected = await finished(broker, broker.submit({method: 'run', device: legacy.id}).runId);
+  assert.equal(rejected.error.code, 'source_limit');
+  assert.match(rejected.error.message, /Update Scripting/);
+  assert.equal(legacy.state.requests.length, 0);
 });
 test('bad revision and mismatched response identity fail closed',async t=>{
   for(const badIdentity of [false,true]) {
@@ -95,10 +125,15 @@ test('bad revision and mismatched response identity fail closed',async t=>{
   }
 });
 test('cancel targets only its run and prevents replacement while native cancellation is outstanding',async t=>{
-  const broker=new AgentBroker(fixture(t));t.after(()=>broker.close());let respond;
-  const peer=device(broker,undefined,(_request,reply)=>{respond=reply;});
+  const root = fixture(t);
+  fs.truncateSync(path.join(root, 'scripts', 'Fixture', 'index.tsx'), 8 * 1024 * 1024 + 1);
+  const broker=new AgentBroker(root);t.after(()=>broker.close());let respond;
+  const peer=device(broker,undefined,(_request,reply)=>{respond=reply;}, {sourceHTTP: true});
   const first=broker.submit({method:'run'});while(!respond)await new Promise(r=>setTimeout(r,5));
+  const { signal } = broker.sourceFile(peer.socket.id, first.runId, 0);
+  assert.equal(signal.aborted, false);
   assert.equal(broker.cancel(first.runId).status,'cancelling');assert.equal(peer.state.cancelled[0].runId,first.runId);
+  assert.equal(signal.aborted, true);
   assert.throws(()=>broker.submit({method:'run'}),e=>e.code==='busy');
   respond({status:'cancelled'});await new Promise(r=>setImmediate(r));assert.equal(peer.state.resumes,1);
   assert.equal(broker.get(first.runId).status,'cancelled');
