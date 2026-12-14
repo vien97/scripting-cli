@@ -287,11 +287,38 @@ test('widget batches reject unsafe/duplicate IDs and preserve named image output
 });
 test('project creation and replacement only switch the watcher after native success',async t=>{
   const root=fixture(t),broker=new AgentBroker(root);t.after(()=>broker.close());let succeed=false;
-  const peer=device(broker,undefined,(request,reply)=>queueMicrotask(()=>reply(succeed?{status:'completed',revision:request.snapshot.revision,result:{project:request.project}}:{status:'failed',result:{currentRevision:'a'.repeat(64)},error:{code:'project_conflict',message:'Inspect first.'}})));
+  const peer=device(broker,undefined,(request,reply)=>queueMicrotask(()=>{
+    if (request.sourceManifest) {
+      assert.equal(request.snapshot, undefined);
+      assert.equal(peer.state.project, 'New Project');
+      const index = request.sourceManifest.files.findIndex(f => f.path === 'large.bin');
+      const source = broker.sourceFile(peer.socket.id, request.runId, index);
+      assert.equal(source.root, path.join(root, 'scripts', 'Fixture'));
+      assert.equal(source.file.size, 8 * 1024 * 1024 + 1);
+      assert.equal(request.options.expectedRevision, 'a'.repeat(64));
+    }
+    reply(succeed?{status:'completed',revision:(request.snapshot ?? request.sourceManifest).revision,result:{project:request.project}}:{status:'failed',result:{currentRevision:'a'.repeat(64)},error:{code:'project_conflict',message:'Inspect first.'}});
+  }),{sourceHTTP:true,attachSourceHTTP:true});
   const failed=await finished(broker,broker.submit({method:'projects.attach',project:'Fixture'}).runId);assert.equal(failed.error.code,'script_conflict');assert.equal(peer.state.project,'Fixture');
   succeed=true;const created=await finished(broker,broker.submit({method:'projects.create',project:'New Project'}).runId);
   assert.equal(created.status,'completed');assert.equal(peer.state.project,'New Project');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,'scripts','New Project','script.json'))).name,'New Project');
+  fs.writeFileSync(path.join(root, 'scripts', 'Fixture', 'large.bin'), Buffer.alloc(8 * 1024 * 1024 + 1));
+  const command = {method:'scripts.attach',script:'Fixture',options:{replace:true,expectedRevision:'a'.repeat(64)}};
+  const runOnly = device(broker,undefined,undefined,{sourceHTTP:true});
+  const unsupported = await finished(broker, broker.submit({...command,device:runOnly.id}).runId);
+  assert.equal(unsupported.error.code,'source_limit');
+  assert.match(unsupported.error.message,/Update Scripting to attach/);
+  assert.equal(runOnly.state.requests.length,0);
+  succeed=false;
+  const conflict = await finished(broker,broker.submit({...command,device:peer.id}).runId);
+  assert.equal(conflict.error.code,'script_conflict');
+  assert.equal(peer.state.project,'New Project');
+  succeed=true;
+  const attached = await finished(broker,broker.submit({...command,device:peer.id}).runId);
+  assert.equal(attached.status,'completed');
+  assert.equal(peer.state.project,'Fixture');
+  assert.throws(()=>broker.sourceFile(peer.socket.id,attached.runId,0),e=>e.code==='source_unavailable');
   for(const project of ['../bad','.hidden','bad:name'])assert.throws(()=>broker.submit({method:'projects.create',project}),e=>e.code==='invalid_script');
 });
 test('actual stream CLI emits live JSONL before completion, then one final structured result',async t=>{

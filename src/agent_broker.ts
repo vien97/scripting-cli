@@ -31,6 +31,7 @@ export class AgentBroker {
       const capabilities = scriptCapabilities(meta.capabilities);
       if (meta.screenshotFinal === true && !capabilities.includes('screenshot-final')) capabilities.push('screenshot-final');
       if (meta.sourceHTTP === true && !capabilities.includes('source-http-v1')) capabilities.push('source-http-v1');
+      if (meta.attachSourceHTTP === true && !capabilities.includes('attach-source-http-v1')) capabilities.push('attach-source-http-v1');
       if (peer.metadata && peer.metadata.sessionId !== meta.sessionId) this.invalidate(peer);
       peer.metadata = {protocolVersion:1,deviceId:meta.deviceId,sessionId:meta.sessionId,
         name:typeof meta.name==='string'?meta.name.slice(0,128):'Scripting device',
@@ -161,9 +162,10 @@ export class AgentBroker {
         try {
           snapshot = await snapshotScript(this.workspace, job.script!, ignore);
         } catch (error) {
-          if (command.method !== 'run' || !(error instanceof SourceByteLimitError)) throw error;
-          if (!peer.metadata.capabilities.includes('source-http-v1')) {
-            throw new AgentError('source_limit', `${error.message} Update Scripting to run large scripts from the CLI.`);
+          const attach = command.method === 'scripts.attach';
+          if ((!attach && command.method !== 'run') || !(error instanceof SourceByteLimitError)) throw error;
+          if (!peer.metadata.capabilities.includes(attach ? 'attach-source-http-v1' : 'source-http-v1')) {
+            throw new AgentError('source_limit', `${error.message} Update Scripting to ${attach ? 'attach' : 'run'} large scripts from the CLI.`);
           }
           sourceManifest = await snapshotScript(this.workspace, job.script!, ignore, 'scripts', true, () => {
             if (job.cancellationRequested || terminal(job.status)) throw new AgentError('cancelled', 'Source preparation cancelled.');
@@ -233,7 +235,7 @@ export class AgentBroker {
     const signal = pending?.sourceSignal;
     if (!job || !peer?.socket.connected || !request || !signal || signal.aborted || request.runId !== runId ||
         request.sessionId !== peer.metadata?.sessionId || job.cancellationRequested || terminal(job.status) ||
-        Date.now() >= request.deadline || this.selectedScript(peer) !== job.script) {
+        Date.now() >= request.deadline || (scriptMethod(request.method) !== 'scripts.attach' && this.selectedScript(peer) !== job.script)) {
       throw new AgentError('source_unavailable', 'The desktop source transfer is no longer active.');
     }
     const manifest = request.sourceManifest as SourceManifest | undefined;

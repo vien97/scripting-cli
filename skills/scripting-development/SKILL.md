@@ -22,6 +22,7 @@ Use the connected App as the source of API documentation and runtime/rendering e
 
 ## Iterate using evidence
 
+- Inline snapshots allow 8 MiB. With a compatible App, `run` and `scripts attach` support up to 100 MiB and 2000 files. Check `scripting-cli devices --json` for `source-http-v1` (run) and `attach-source-http-v1` (attach). Keep required assets in the script.
 - Edit only the requested script. `run "Script" --query-parameters '{"sample":true}' --json` takes a bounded snapshot and executes only after the App confirms its revision. Use `requestedRevision` versus `revision` to distinguish attempted from applied source. Changes after snapshot capture belong to another run.
 - Ordinary scripts should call `Script.exit(result)` to finish. Inspect `status`, `error.code`, `result.value`, stdout/stderr and diagnostics; a nonzero result is not success because a page once appeared. Diagnostic paths are script-relative, lines/columns are one-based. Runtime errors and TypeScript diagnostics are distinct evidence.
 - Use `--stream` for JSONL stage/log/diagnostic events followed by one `type: result` record. It replaces single-result stdout formatting; never parse the entire stream as one JSON value. A `gap` means retained events were lost; final logs may also report `logsTruncated`.

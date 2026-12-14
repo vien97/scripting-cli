@@ -292,10 +292,10 @@ or device timeout, `130` caller cancellation. Stable error codes include
 `unsupported_capability`. Inspect the result instead of treating a successful
 connection or preview presentation as completed execution.
 
-Inline snapshots include at most 8 MiB. With a compatible App, `run` can transfer
-up to 100 MiB using individual file downloads. Both transfers allow up to 2000
-regular files. The App checks the complete revision before applying it and
-running the script.
+Inline snapshots include at most 8 MiB. With a compatible App, `run` and
+`scripts attach` can transfer up to 100 MiB using individual file downloads.
+Both transfers allow up to 2000 regular files. The App checks the complete
+revision before applying it. Only `run` executes the script.
 `scripts inspect` reads file digests on the App without transferring source bytes.
 Both paths use the existing ignore rules. Source symlinks and unsafe paths are
 rejected. Screenshots are bounded to 8 MiB and 16 megapixels. The App preserves excluded files and the
